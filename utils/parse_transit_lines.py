@@ -1,6 +1,7 @@
-"""Convert Cube transit LINE records into a pandas DataFrame of directed links."""
+"""Parse Cube transit LINE records into structured records or directed link DataFrames."""
 
 import argparse
+from dataclasses import dataclass
 from pathlib import Path
 import re
 import shlex
@@ -11,44 +12,99 @@ import pandas as pd
 
 DEFAULT_INPUT = Path(__file__).resolve().parent.parent / "trn" / "transitLines.lin"
 COLUMNS = ["LINE NAME", "MODE", "ONEWAY", "A", "B", "source"]
+_SOURCE_HEADER_RE = re.compile(r"^[ \t]*;#+[ \t]*From:[ \t]*([^\r\n]*)", re.MULTILINE)
+_LINE_START_RE = re.compile(r"(?im)^[ \t]*LINE\b")
 
 
-def parse_transit_text(text: str, default_oneway: str = "F") -> pd.DataFrame:
-    """Parse LINE records, treating negative node IDs as non-stop nodes.
+@dataclass
+class LineRecord:
+    """Single Cube LINE record with signed node IDs and exact source text span."""
 
-    Endpoints use absolute node IDs. Repeated traversals are retained; reverse
-    traversals for two-way lines follow all forward traversals in route order.
-    Missing ONEWAY uses default_oneway with a warning; Y/N also mean T/F.
-    Source paths come from From headers; records before any header use empty text.
+    name: str
+    mode: int
+    oneway: str
+    has_oneway_attr: bool
+    nodes: list[int]
+    source: str
+    start: int
+    end: int
+    raw_text: str
+
+
+def parse_line_records(
+    text: str,
+    default_oneway: str = "F",
+    warn_missing_oneway: bool = True,
+) -> list[LineRecord]:
+    """Parse every LINE record in Cube .lin text, preserving signed nodes and spans.
+
+    Negative node IDs represent non-stop pass-through nodes. Missing ONEWAY uses
+    default_oneway (optionally emitting a UserWarning); Y/N also mean T/F.
+    Source paths come from preceding `;### From:` headers (empty string if none).
     """
     default_oneway = default_oneway.upper()
     if default_oneway not in {"T", "F", "Y", "N"}:
         raise ValueError(f"Invalid default ONEWAY: {default_oneway!r}")
-    sections = re.split(r"^[ \t]*;#+[ \t]*From:[ \t]*([^\r\n]*)", text, flags=re.MULTILINE)
-    tokens = []
-    for section_index in range(0, len(sections), 2):
-        source = sections[section_index - 1].strip() if section_index else ""
-        lexer = shlex.shlex(sections[section_index], posix=True, punctuation_chars="=")
+
+    source_headers = [
+        (m.start(), m.group(1).strip()) for m in _SOURCE_HEADER_RE.finditer(text)
+    ]
+    line_matches = list(_LINE_START_RE.finditer(text))
+    records: list[LineRecord] = []
+    header_idx = 0
+    current_source = ""
+
+    for idx, match in enumerate(line_matches):
+        start = match.start()
+        while header_idx < len(source_headers) and source_headers[header_idx][0] < start:
+            current_source = source_headers[header_idx][1]
+            header_idx += 1
+
+        end = line_matches[idx + 1].start() if idx + 1 < len(line_matches) else len(text)
+        chunk = text[start:end]
+        next_header = _SOURCE_HEADER_RE.search(chunk)
+        if next_header:
+            end = start + next_header.start()
+            chunk = text[start:end]
+        raw_trimmed = chunk.rstrip()
+        end = start + len(raw_trimmed)
+
+        lexer = shlex.shlex(raw_trimmed, posix=True, punctuation_chars="=")
         lexer.whitespace += ","
         lexer.whitespace_split = True
         lexer.commenters = ";"
-        tokens.extend((token, source) for token in lexer)
-    rows = []
-    attributes: dict[str, str] = {}
-    nodes: list[int] = []
-    in_line = False
-    in_nodes = False
-    line_source = ""
+        tokens = list(lexer)
 
-    def append_links() -> None:
-        if not in_line:
-            return
+        attributes: dict[str, str] = {}
+        nodes: list[int] = []
+        in_nodes = False
+        position = 1  # skip leading LINE token
+        while position < len(tokens):
+            token = tokens[position]
+            if position + 1 < len(tokens) and tokens[position + 1] == "=":
+                if position + 2 >= len(tokens):
+                    raise ValueError(f"Unexpected or incomplete assignment: {token!r}")
+                key = token.upper()
+                value = tokens[position + 2]
+                if key == "N":
+                    nodes.append(int(value))
+                    in_nodes = True
+                else:
+                    attributes[key] = value
+                position += 3
+            elif in_nodes and re.fullmatch(r"[+-]?\d+", token):
+                nodes.append(int(token))
+                position += 1
+            else:
+                raise ValueError(f"Unexpected token in transit file: {token!r}")
+
         missing = {"NAME", "MODE"} - attributes.keys()
         if missing:
             raise ValueError(f"LINE is missing attributes: {sorted(missing)}")
         name = attributes["NAME"]
         mode = int(attributes["MODE"])
-        if "ONEWAY" not in attributes:
+        has_oneway = "ONEWAY" in attributes
+        if not has_oneway and warn_missing_oneway:
             warnings.warn(
                 f"LINE {name!r}: missing ONEWAY; using {default_oneway}",
                 stacklevel=2,
@@ -58,39 +114,44 @@ def parse_transit_text(text: str, default_oneway: str = "F") -> pd.DataFrame:
             raise ValueError(f"LINE {name!r}: invalid ONEWAY {oneway!r}")
         if not nodes:
             raise ValueError(f"LINE {name!r}: missing N node list")
-        links = list(zip(nodes, nodes[1:]))
-        if oneway in {"F", "N"}:
-            links += [(end, start) for start, end in reversed(links)]
-        rows.extend((name, mode, oneway, start, end, line_source) for start, end in links)
 
-    position = 0
-    while position < len(tokens):
-        token, source = tokens[position]
-        if token.upper() == "LINE":
-            append_links()
-            attributes = {}
-            nodes = []
-            in_line = True
-            in_nodes = False
-            line_source = source
-            position += 1
-        elif position + 1 < len(tokens) and tokens[position + 1][0] == "=":
-            if not in_line or position + 2 >= len(tokens):
-                raise ValueError(f"Unexpected or incomplete assignment: {token!r}")
-            key = token.upper()
-            value = tokens[position + 2][0]
-            if key == "N":
-                nodes.append(abs(int(value)))
-                in_nodes = True
-            else:
-                attributes[key] = value
-            position += 3
-        elif in_nodes and re.fullmatch(r"[+-]?\d+", token):
-            nodes.append(abs(int(token)))
-            position += 1
-        else:
-            raise ValueError(f"Unexpected token in transit file: {token!r}")
-    append_links()
+        records.append(
+            LineRecord(
+                name=name,
+                mode=mode,
+                oneway=oneway,
+                has_oneway_attr=has_oneway,
+                nodes=nodes,
+                source=current_source,
+                start=start,
+                end=end,
+                raw_text=raw_trimmed,
+            )
+        )
+    return records
+
+
+def parse_transit_text(text: str, default_oneway: str = "F") -> pd.DataFrame:
+    """Parse LINE records into a DataFrame of directed (A, B) transit links.
+
+    Endpoints use absolute node IDs. Repeated traversals are retained; reverse
+    traversals for two-way lines follow all forward traversals in route order.
+    Missing ONEWAY uses default_oneway with a warning; Y/N also mean T/F.
+    Source paths come from From headers; records before any header use empty text.
+    """
+    records = parse_line_records(
+        text, default_oneway=default_oneway, warn_missing_oneway=True
+    )
+    rows = []
+    for rec in records:
+        abs_nodes = [abs(n) for n in rec.nodes]
+        links = list(zip(abs_nodes, abs_nodes[1:]))
+        if rec.oneway in {"F", "N"}:
+            links += [(end, start) for start, end in reversed(links)]
+        rows.extend(
+            (rec.name, rec.mode, rec.oneway, start, end, rec.source)
+            for start, end in links
+        )
     return pd.DataFrame(rows, columns=COLUMNS).astype(
         {"MODE": "int64", "A": "int64", "B": "int64", "source": "string"}
     )
