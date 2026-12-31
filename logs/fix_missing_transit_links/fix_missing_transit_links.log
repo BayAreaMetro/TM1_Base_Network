@@ -1,0 +1,47 @@
+Fix Missing Roadway Links for Base-Year Bus Transit Lines
+=========================================================
+
+Script:
+  utils/fix_missing_transit_links.py
+  (using utils/parse_transit_lines.py and utils/reroute_transit_lines.py)
+
+Inputs:
+  Transit lines:       trn/transitLines.lin
+  Transit-only links:  trn/transitLines.link
+  Roadway links:       shapefiles/network_links.shp (routing graph: FT != 6, weight: DISTANCE)
+
+Diagnosis summary:
+  - 66 local/express bus lines had links absent from shapefiles/network_links.shp.
+  - 37 lines used valid transit-only links already defined in trn/transitLines.link (no changes needed).
+  - 29 two-way (ONEWAY=F or missing ONEWAY) bus lines had genuinely missing reverse links (0 missing forward links).
+
+Changes applied to trn/transitLines.lin:
+  1. Set ONEWAY=T without splitting (5 directional-named lines with existing opposite-direction partners):
+     21_5OUTA, 42_28EB, 42_28WB, 86_98XNB, 86_98XSB
+  2. Split into forward (ONEWAY=T, original NAME) and reverse (ONEWAY=T, <NAME>-) and rerouted
+     stop-to-stop on network_links.shp (24 lines, 49 segments):
+     21_58, 21_714, 21_TBUS,
+     24_138, 24_142, 24_278, 24_713,
+     28_200VTA, 28_60VTA, 28_SCVMCVTA,
+     30_19, 30_76AC, 30_801AC, 30_805,
+     42_14, 42_17, 42_18, 42_19, 42_20,
+     70_GG23, 70_GG61,
+     86_95X, 86_96X, 86_97X
+
+Support files audit (trn/):
+  - removed_stops: [] (all original stops preserved on both forward and reverse lines)
+  - support_file_line_name_hits (*.far, *.pnr, *.access, *.link, *.xfer, *.zac): {}
+  - split_lines_in_transitLineToVehicle.csv: [] (all 24 new <NAME>- lines covered by transitPrefixToVehicle.csv)
+  - oneway_fix_lines_in_transitLineToVehicle.csv: ['21_5OUTA'] (name unchanged)
+  -> No updates required to support files or vehicle tables.
+
+Verification:
+  - parse_transit_lines.py warnings: 0
+  - Remaining missing local bus links (excluding transitLines.link): 0
+  - Remaining missing express bus links (excluding transitLines.link): 0
+  - Total LINE records: 841 (817 original + 24 new reverse lines), all unique and <= 12 chars
+  - Wrangler.TransitNetwork parsed 841 lines cleanly
+
+Companion QA/QC artifacts in this folder:
+  - reroute_missing_links_qaqc.csv  (segment-level before/after links, distances, detour ratios, node sequences)
+  - transit_reroute_qaqc.gpkg       (ArcGIS QA/QC layers: lines_diff, links_before, links_after, stops_diff)
